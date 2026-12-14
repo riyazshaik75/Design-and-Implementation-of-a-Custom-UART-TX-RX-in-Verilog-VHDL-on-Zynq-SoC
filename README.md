@@ -1,6 +1,21 @@
 # Design-and-Implementation-of-a-Custom-UART-TX-RX-in-Verilog-VHDL-on-Zynq-SoC
 A custom UART (8N1, 9600 baud) written in Verilog and implemented on the programmable logic of a Zynq-7000 SoC (XC7Z010CLG400-1, EDGE Zynq development board) using Xilinx Vivado. It includes a self-checking loopback test that reports pass or fail on LEDs, so the design can be checked on the board without extra equipment.
 
+ABSTRACT:
+This project implements a custom Universal Asynchronous Receiver/Transmitter (UART) in 
+Verilog on the Programmable Logic (PL) of a Zynq-7000 SoC. The design contains a baud rate 
+generator, a finite-state-machine (FSM) based transmitter, and an FSM-based receiver that uses 
+16x oversampling with mid-bit sampling, together with a 2-flip-flop input synchronizer. The 
+UART runs at 9600 baud with 8 data bits, no parity and one stop bit (8N1) from a 50 MHz 
+clock. A self-checking FPGA top module sends the byte 0x41 ('A') through the transmitter, 
+receives it back through an internal loopback, compares the received byte, and shows the result 
+on four LEDs: all LEDs on indicates an error, while a pass alternately displays the upper nibble 
+(0100) and lower nibble (0001) of 'A'. The architecture is planned to be extended with FIFO 
+buffers and an AXI4-Lite wrapper so that the ARM Cortex-A9 Processing System (PS) can 
+configure the UART and exchange data through memory-mapped registers, demonstrating PSPL co-design. The design is verified through simulation in Vivado and hardware testing on the 
+FPGA board.
+
+
 Algorithm and Flow Chart
 <img width="1054" height="1014" alt="image" src="https://github.com/user-attachments/assets/5d6a25a6-1e33-4739-b087-205da95b556c" />
 
@@ -40,8 +55,6 @@ Tools
 
 Verilog HDL, Xilinx Vivado (simulation, synthesis, implementation, Hardware Manager).
 
-Author Shaik Riyaz
-
-
+Author 
 Shaik Narsapuram Riyaz
 

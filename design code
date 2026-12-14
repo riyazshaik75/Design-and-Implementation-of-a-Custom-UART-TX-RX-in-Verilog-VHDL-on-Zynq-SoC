@@ -1,0 +1,718 @@
+module uart_fpga_test ( 
+ input wire clk, 
+ input wire rst, // push button (see note on polarity in XDC) 
+ output wire [3:0] led, 
+ output wire uart_tx 
+); 
+ // ---- Reset synchronizer (button is asynchronous) ---- 
+ reg rst_s1 = 1'b1, rst_s2 = 1'b1; 
+ always @(posedge clk) begin 
+ rst_s1 <= rst; 
+ rst_s2 <= rst_s1; 
+ end 
+ wire rst_int = rst_s2; 
+ // ---- UART signals ---- 
+ reg wr_en; 
+ reg rdy_clr; 
+ reg [7:0] tx_data; 
+ wire tx_busy; 
+ wire rx_rdy; 
+ wire [7:0] rx_data; 
+22
+ // ---- Internal loopback ---- 
+ wire rx_internal = uart_tx; 
+ uart_top uart_inst ( 
+ .clk (clk), 
+ .rst (rst_int), 
+ .wr_en (wr_en), 
+ .tx_data (tx_data), 
+ .tx (uart_tx), 
+ .tx_busy (tx_busy), 
+ .rx (rx_internal), 
+ .rdy_clr (rdy_clr), 
+ .rx_rdy (rx_rdy), 
+ .rx_data (rx_data) 
+ ); 
+ // ---- Test controller ---- 
+ localparam IDLE = 2'b00; 
+ localparam SEND = 2'b01; 
+ localparam WAIT_RX = 2'b10; 
+ localparam FINISHED = 2'b11; 
+ reg [1:0] state; 
+ reg [25:0] delay_counter; 
+ reg [25:0] timeout_counter; 
+ reg test_started; 
+ reg test_pass; 
+ reg test_error; 
+ always @(posedge clk) begin 
+ if (rst_int) begin 
+ state <= IDLE; 
+ delay_counter <= 26'd0; 
+ timeout_counter <= 26'd0; 
+ tx_data <= 8'h41; 
+ wr_en <= 1'b0; 
+ rdy_clr <= 1'b0; 
+ test_started <= 1'b0; 
+ test_pass <= 1'b0; 
+ test_error <= 1'b0; 
+ end 
+ else begin 
+ wr_en <= 1'b0; 
+ rdy_clr <= 1'b0; 
+ case (state) 
+ IDLE: begin 
+ if (delay_counter == 26'd49_999_999) begin // 1 s start-up delay 
+ delay_counter <= 26'd0; 
+ test_started <= 1'b1; 
+ state <= SEND; 
+ end 
+ else 
+23
+ delay_counter <= delay_counter + 1'b1; 
+ end 
+ SEND: begin 
+ if (!tx_busy) begin 
+ wr_en <= 1'b1; 
+ timeout_counter <= 26'd0; 
+ state <= WAIT_RX; 
+ end 
+ end 
+ WAIT_RX: begin 
+ if (rx_rdy) begin 
+ if (rx_data == 8'h41) 
+ test_pass <= 1'b1; 
+ else 
+ test_error <= 1'b1; 
+ rdy_clr <= 1'b1; 
+ state <= FINISHED; 
+ end 
+ else if (timeout_counter == 26'd49_999_999) begin // 1 s timeout 
+ test_error <= 1'b1; 
+ state <= FINISHED; 
+ end 
+ else 
+ timeout_counter <= timeout_counter + 1'b1; 
+ end 
+ FINISHED: state <= FINISHED; 
+ default: state <= IDLE; 
+ endcase 
+ end 
+ end 
+ // ---- LED nibble toggle (0.5 s) ---- 
+ reg [24:0] led_counter; 
+ reg nibble_select; 
+ always @(posedge clk) begin 
+ if (rst_int) begin 
+ led_counter <= 25'd0; 
+ nibble_select <= 1'b0; 
+ end 
+ else if (led_counter == 25'd24_999_999) begin 
+ led_counter <= 25'd0; 
+ nibble_select <= ~nibble_select; 
+ end 
+ else 
+ led_counter <= led_counter + 1'b1; 
+ end 
+ // ---- LED mapping ---- 
+ // error : all LEDs on 
+ // pass : alternates upper nibble (4 = 0100) / lower nibble (1 = 0001) of 'A' 
+24
+ // else : led[3]=test started, led[1]=rx_rdy (very short pulse) 
+ assign led = 
+ test_error ? 4'b1111 : 
+ test_pass ? (nibble_select ? rx_data[3:0] : rx_data[7:4]) : 
+ {test_started, 1'b0, rx_rdy, 1'b0}; 
+endmodule 
+//-------------------------------------------------------------- 
+// 2) UART wrapper 
+//-------------------------------------------------------------- 
+module uart_top ( 
+ input clk, 
+ input rst, 
+ input wr_en, 
+ input [7:0] tx_data, 
+ output tx, 
+ output tx_busy, 
+ input rx, 
+ input rdy_clr, 
+ output rx_rdy, 
+ output [7:0] rx_data 
+); 
+ wire tx_enb; 
+ wire rx_enb; 
+ baud_rate_generator baud_gen ( 
+ .clk (clk), 
+ .rst (rst), 
+ .tx_enb (tx_enb), 
+ .rx_enb (rx_enb) 
+ ); 
+ transmitter tx_unit ( 
+ .clk (clk), 
+ .rst (rst), 
+ .wr_en (wr_en), 
+ .enb (tx_enb), 
+ .data_in (tx_data), 
+ .tx (tx), 
+ .busy (tx_busy) 
+ ); 
+ receiver rx_unit ( 
+ .clk (clk), 
+ .rst (rst), 
+ .rx (rx), 
+ .rdy_clr (rdy_clr), 
+ .clk_en (rx_enb), 
+ .rdy (rx_rdy), 
+ .data_out (rx_data) 
+ ); 
+endmodule 
+25
+//-------------------------------------------------------------- 
+// 3) Baud rate generator 
+// TX : 50e6 / 5208 = 9600 baud 
+// RX : 50e6 / 325 = 153.8 kHz (~16 x 9600, +0.16 % error) 
+//-------------------------------------------------------------- 
+module baud_rate_generator ( 
+ input clk, 
+ input rst, 
+ output tx_enb, 
+ output rx_enb 
+); 
+ reg [12:0] tx_counter; 
+ reg [9:0] rx_counter; 
+ always @(posedge clk) begin 
+ if (rst) begin 
+ tx_counter <= 13'd0; 
+ rx_counter <= 10'd0; 
+ end 
+ else begin 
+ if (tx_counter == 13'd5207) 
+ tx_counter <= 13'd0; 
+ else 
+ tx_counter <= tx_counter + 1'b1; 
+ if (rx_counter == 10'd324) 
+ rx_counter <= 10'd0; 
+ else 
+ rx_counter <= rx_counter + 1'b1; 
+ end 
+ end 
+ assign tx_enb = (tx_counter == 13'd0); 
+ assign rx_enb = (rx_counter == 10'd0); 
+endmodule 
+//-------------------------------------------------------------- 
+// 4) Transmitter (8N1, LSB first) 
+//-------------------------------------------------------------- 
+module transmitter ( 
+ input clk, 
+ input wr_en, 
+ input rst, 
+ input enb, 
+ input [7:0] data_in, 
+ output reg tx, 
+ output busy 
+); 
+ localparam idle_state = 2'b00; 
+ localparam start_state = 2'b01; 
+ localparam data_state = 2'b10; 
+ localparam stop_state = 2'b11; 
+26
+ reg [7:0] data;
+ reg [2:0] index; 
+ reg [1:0] state; 
+ always @(posedge clk) begin 
+ if (rst) begin 
+ tx <= 1'b1; 
+ state <= idle_state; 
+ index <= 3'd0; 
+ data <= 8'd0; 
+ end 
+ else begin 
+ case (state) 
+ idle_state: begin 
+ tx <= 1'b1; 
+ if (wr_en) begin 
+ data <= data_in; 
+ index <= 3'd0; 
+ state <= start_state; 
+ end 
+ end 
+ start_state: begin 
+ if (enb) begin 
+ tx <= 1'b0; 
+ state <= data_state; 
+ end 
+ end 
+ data_state: begin 
+ if (enb) begin 
+ tx <= data[index]; 
+ if (index == 3'd7) 
+ state <= stop_state; 
+ else 
+ index <= index + 1'b1; 
+ end 
+ end 
+ stop_state: begin 
+ if (enb) begin 
+ tx <= 1'b1; 
+ state <= idle_state; 
+ end 
+ end 
+ default: begin 
+ tx <= 1'b1; 
+ state <= idle_state; 
+ index <= 3'd0; 
+ end 
+ endcase 
+ end 
+27
+ end 
+ assign busy = (state != idle_state); 
+endmodule 
+//-------------------------------------------------------------- 
+// 5) Receiver (16x oversampling, mid-bit sampling) 
+//-------------------------------------------------------------- 
+module receiver ( 
+ input clk, 
+ input rst, 
+ input rx, 
+ input rdy_clr, 
+ input clk_en, 
+ output reg rdy, 
+ output reg [7:0] data_out 
+); 
+ localparam start_state = 2'b00; 
+ localparam data_state = 2'b01; 
+ localparam stop_state = 2'b10; 
+ // 2-FF synchronizer: rx is asynchronous when it comes from a real pin 
+ reg rx_s1 = 1'b1, rx_s2 = 1'b1; 
+ always @(posedge clk) begin 
+ rx_s1 <= rx; 
+ rx_s2 <= rx_s1; 
+ end 
+ wire rx_sync = rx_s2; 
+ reg [1:0] state; 
+ reg [3:0] sample; 
+ reg [3:0] index; 
+ reg [7:0] temp_reg; 
+ always @(posedge clk) begin 
+ if (rst) begin 
+ rdy <= 1'b0; 
+ data_out <= 8'd0; 
+ state <= start_state; 
+ sample <= 4'd0; 
+ index <= 4'd0; 
+ temp_reg <= 8'd0; 
+ end 
+ else begin 
+ if (rdy_clr) 
+ rdy <= 1'b0; 
+ if (clk_en) begin 
+ case (state) 
+ start_state: begin 
+ if (rx_sync == 1'b0) begin 
+ sample <= sample + 1'b1; 
+ if (sample == 4'hF) begin // 16 low ticks = valid start bit 
+ state <= data_state; 
+28
+ sample <= 4'd0; 
+ index <= 4'd0; 
+ temp_reg <= 8'd0; 
+ end 
+ end 
+ else 
+ sample <= 4'd0; // glitch -> restart 
+ end 
+ data_state: begin 
+ sample <= sample + 1'b1; 
+ if (sample == 4'h8) // middle of bit 
+ temp_reg[index[2:0]] <= rx_sync; 
+ if (sample == 4'hF) begin 
+ sample <= 4'd0; 
+ if (index == 4'd7) 
+ state <= stop_state; 
+ else 
+ index <= index + 1'b1; 
+ end 
+ end 
+ stop_state: begin 
+ sample <= sample + 1'b1; 
+ if (sample == 4'hF) begin 
+ state <= start_state; 
+ data_out <= temp_reg; 
+ rdy <= 1'b1; 
+ sample <= 4'd0; 
+ index <= 4'd0; 
+ end 
+ end 
+ default: begin 
+ state <= start_state; 
+ sample <= 4'd0; 
+ index <= 4'd0; 
+ end 
+ endcase 
+ end 
+ end 
+ end 
+endmodule 
+//============================================================== 
+// UART loopback test - 50 MHz clock, 9600 baud, 8N1 
+// Order: top test module -> uart_top -> baud gen -> TX -> RX 
+//============================================================== 
+//-------------------------------------------------------------- 
+// 1) FPGA top: self-test controller + LED display 
+//-------------------------------------------------------------- 
+module uart_fpga_test ( 
+29
+ input wire clk, 
+ input wire rst, // push button (see note on polarity in XDC) 
+ output wire [3:0] led, 
+ output wire uart_tx 
+); 
+ // ---- Reset synchronizer (button is asynchronous) ---- 
+ reg rst_s1 = 1'b1, rst_s2 = 1'b1; 
+ always @(posedge clk) begin 
+ rst_s1 <= rst; 
+ rst_s2 <= rst_s1; 
+ end 
+ wire rst_int = rst_s2; 
+ // ---- UART signals ---- 
+ reg wr_en; 
+ reg rdy_clr; 
+ reg [7:0] tx_data; 
+ wire tx_busy; 
+ wire rx_rdy; 
+ wire [7:0] rx_data; 
+ // ---- Internal loopback ---- 
+ wire rx_internal = uart_tx; 
+ uart_top uart_inst ( 
+ .clk (clk), 
+ .rst (rst_int), 
+ .wr_en (wr_en), 
+ .tx_data (tx_data), 
+ .tx (uart_tx), 
+ .tx_busy (tx_busy), 
+ .rx (rx_internal), 
+ .rdy_clr (rdy_clr), 
+ .rx_rdy (rx_rdy), 
+ .rx_data (rx_data) 
+ ); 
+ // ---- Test controller ---- 
+ localparam IDLE = 2'b00; 
+ localparam SEND = 2'b01; 
+ localparam WAIT_RX = 2'b10; 
+ localparam FINISHED = 2'b11; 
+ reg [1:0] state; 
+ reg [25:0] delay_counter; 
+ reg [25:0] timeout_counter; 
+ reg test_started; 
+ reg test_pass; 
+ reg test_error; 
+ always @(posedge clk) begin 
+ if (rst_int) begin 
+ state <= IDLE; 
+ delay_counter <= 26'd0; 
+30
+ timeout_counter <= 26'd0; 
+ tx_data <= 8'h41; 
+ wr_en <= 1'b0; 
+ rdy_clr <= 1'b0; 
+ test_started <= 1'b0; 
+ test_pass <= 1'b0; 
+ test_error <= 1'b0; 
+ end 
+ else begin 
+ wr_en <= 1'b0; 
+ rdy_clr <= 1'b0; 
+ case (state) 
+ IDLE: begin 
+ if (delay_counter == 26'd49_999_999) begin // 1 s start-up delay 
+ delay_counter <= 26'd0; 
+ test_started <= 1'b1; 
+ state <= SEND; 
+ end 
+ else 
+ delay_counter <= delay_counter + 1'b1; 
+ end 
+ SEND: begin 
+ if (!tx_busy) begin 
+ wr_en <= 1'b1; 
+ timeout_counter <= 26'd0; 
+ state <= WAIT_RX; 
+ end 
+ end 
+ WAIT_RX: begin 
+ if (rx_rdy) begin 
+ if (rx_data == 8'h41) 
+ test_pass <= 1'b1; 
+ else 
+ test_error <= 1'b1; 
+ rdy_clr <= 1'b1; 
+ state <= FINISHED; 
+ end 
+ else if (timeout_counter == 26'd49_999_999) begin // 1 s timeout 
+ test_error <= 1'b1; 
+ state <= FINISHED; 
+ end 
+ else 
+ timeout_counter <= timeout_counter + 1'b1; 
+ end 
+ FINISHED: state <= FINISHED; 
+ default: state <= IDLE; 
+ endcase 
+ end 
+31
+ end 
+ // ---- LED nibble toggle (0.5 s) ---- 
+ reg [24:0] led_counter; 
+ reg nibble_select; 
+ always @(posedge clk) begin 
+ if (rst_int) begin 
+ led_counter <= 25'd0; 
+ nibble_select <= 1'b0; 
+ end 
+ else if (led_counter == 25'd24_999_999) begin 
+ led_counter <= 25'd0; 
+ nibble_select <= ~nibble_select; 
+ end 
+ else 
+ led_counter <= led_counter + 1'b1; 
+ end 
+ // ---- LED mapping ---- 
+ // error : all LEDs on 
+ // pass : alternates upper nibble (4 = 0100) / lower nibble (1 = 0001) of 'A' 
+ // else : led[3]=test started, led[1]=rx_rdy (very short pulse) 
+ assign led = 
+ test_error ? 4'b1111 : 
+ test_pass ? (nibble_select ? rx_data[3:0] : rx_data[7:4]) : 
+ {test_started, 1'b0, rx_rdy, 1'b0}; 
+endmodule 
+//-------------------------------------------------------------- 
+// 2) UART wrapper 
+//-------------------------------------------------------------- 
+module uart_top ( 
+ input clk, 
+ input rst, 
+ input wr_en, 
+ input [7:0] tx_data, 
+ output tx, 
+ output tx_busy, 
+ input rx, 
+ input rdy_clr, 
+ output rx_rdy, 
+ output [7:0] rx_data 
+); 
+ wire tx_enb; 
+ wire rx_enb; 
+ baud_rate_generator baud_gen ( 
+ .clk (clk), 
+ .rst (rst), 
+ .tx_enb (tx_enb), 
+ .rx_enb (rx_enb) 
+ ); 
+32
+ transmitter tx_unit ( 
+ .clk (clk), 
+ .rst (rst), 
+ .wr_en (wr_en), 
+ .enb (tx_enb), 
+ .data_in (tx_data), 
+ .tx (tx), 
+ .busy (tx_busy) 
+ ); 
+ receiver rx_unit ( 
+ .clk (clk), 
+ .rst (rst), 
+ .rx (rx), 
+ .rdy_clr (rdy_clr), 
+ .clk_en (rx_enb), 
+ .rdy (rx_rdy), 
+ .data_out (rx_data) 
+ ); 
+endmodule 
+//-------------------------------------------------------------- 
+// 3) Baud rate generator 
+// TX : 50e6 / 5208 = 9600 baud 
+// RX : 50e6 / 325 = 153.8 kHz (~16 x 9600, +0.16 % error) 
+//-------------------------------------------------------------- 
+module baud_rate_generator ( 
+ input clk, 
+ input rst, 
+ output tx_enb, 
+ output rx_enb 
+); 
+ reg [12:0] tx_counter; 
+ reg [9:0] rx_counter; 
+ always @(posedge clk) begin 
+ if (rst) begin 
+ tx_counter <= 13'd0; 
+ rx_counter <= 10'd0; 
+ end 
+ else begin 
+ if (tx_counter == 13'd5207) 
+ tx_counter <= 13'd0; 
+ else 
+ tx_counter <= tx_counter + 1'b1; 
+ if (rx_counter == 10'd324) 
+ rx_counter <= 10'd0; 
+ else 
+ rx_counter <= rx_counter + 1'b1; 
+ end 
+ end 
+33
+ assign tx_enb = (tx_counter == 13'd0); 
+ assign rx_enb = (rx_counter == 10'd0); 
+endmodule 
+//-------------------------------------------------------------- 
+// 4) Transmitter (8N1, LSB first) 
+//-------------------------------------------------------------- 
+module transmitter ( 
+ input clk, 
+ input wr_en, 
+ input rst, 
+ input enb, 
+ input [7:0] data_in, 
+ output reg tx, 
+ output busy 
+); 
+ localparam idle_state = 2'b00; 
+ localparam start_state = 2'b01; 
+ localparam data_state = 2'b10; 
+ localparam stop_state = 2'b11; 
+ reg [7:0] data; 
+ reg [2:0] index; 
+ reg [1:0] state; 
+ always @(posedge clk) begin 
+ if (rst) begin 
+ tx <= 1'b1; 
+ state <= idle_state; 
+ index <= 3'd0; 
+ data <= 8'd0; 
+ end 
+ else begin 
+ case (state) 
+ idle_state: begin 
+ tx <= 1'b1; 
+ if (wr_en) begin 
+ data <= data_in; 
+ index <= 3'd0; 
+ state <= start_state; 
+ end 
+ end 
+ start_state: begin 
+ if (enb) begin 
+ tx <= 1'b0; 
+ state <= data_state; 
+ end 
+ end 
+ data_state: begin 
+ if (enb) begin 
+ tx <= data[index]; 
+34
+ if (index == 3'd7) 
+ state <= stop_state; 
+ else 
+ index <= index + 1'b1; 
+ end 
+ end 
+ stop_state: begin 
+ if (enb) begin 
+ tx <= 1'b1; 
+ state <= idle_state; 
+ end 
+ end 
+ default: begin 
+ tx <= 1'b1; 
+ state <= idle_state; 
+ index <= 3'd0; 
+ end 
+ endcase 
+ end 
+ end 
+ assign busy = (state != idle_state); 
+endmodule 
+//-------------------------------------------------------------- 
+// 5) Receiver (16x oversampling, mid-bit sampling) 
+//-------------------------------------------------------------- 
+module receiver ( 
+ input clk, 
+ input rst, 
+ input rx, 
+ input rdy_clr, 
+ input clk_en, 
+ output reg rdy, 
+ output reg [7:0] data_out 
+); 
+ localparam start_state = 2'b00; 
+ localparam data_state = 2'b01; 
+ localparam stop_state = 2'b10; 
+ // 2-FF synchronizer: rx is asynchronous when it comes from a real pin 
+ reg rx_s1 = 1'b1, rx_s2 = 1'b1; 
+ always @(posedge clk) begin 
+ rx_s1 <= rx; 
+ rx_s2 <= rx_s1; 
+ end 
+ wire rx_sync = rx_s2; 
+ reg [1:0] state; 
+ reg [3:0] sample; 
+ reg [3:0] index; 
+ reg [7:0] temp_reg; 
+35
+ always @(posedge clk) begin 
+ if (rst) begin 
+ rdy <= 1'b0; 
+ data_out <= 8'd0; 
+ state <= start_state; 
+ sample <= 4'd0; 
+ index <= 4'd0; 
+ temp_reg <= 8'd0; 
+ end 
+ else begin 
+ if (rdy_clr) 
+ rdy <= 1'b0; 
+ if (clk_en) begin 
+ case (state) 
+ start_state: begin 
+ if (rx_sync == 1'b0) begin 
+ sample <= sample + 1'b1; 
+ if (sample == 4'hF) begin // 16 low ticks = valid start bit 
+ state <= data_state; 
+ sample <= 4'd0; 
+ index <= 4'd0; 
+ temp_reg <= 8'd0; 
+ end 
+ end 
+ else 
+ sample <= 4'd0; // glitch -> restart 
+ end 
+ data_state: begin 
+ sample <= sample + 1'b1; 
+ if (sample == 4'h8) // middle of bit 
+ temp_reg[index[2:0]] <= rx_sync; 
+ if (sample == 4'hF) begin 
+ sample <= 4'd0; 
+ if (index == 4'd7) 
+ state <= stop_state; 
+ else 
+ index <= index + 1'b1; 
+ end 
+ end 
+ stop_state: begin 
+ sample <= sample + 1'b1; 
+ if (sample == 4'hF) begin 
+ state <= start_state; 
+ data_out <= temp_reg; 
+ rdy <= 1'b1; 
+ sample <= 4'd0; 
+ index <= 4'd0; 
+ end 
+36
+ end 
+ default: begin 
+ state <= start_state; 
+ sample <= 4'd0; 
+ index <= 4'd0; 
+ end 
+ endcase 
+ end 
+ end 
+ end 
+endmodule

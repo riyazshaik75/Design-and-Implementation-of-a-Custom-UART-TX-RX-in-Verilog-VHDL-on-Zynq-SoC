@@ -1,0 +1,12 @@
+This project implements a custom Universal Asynchronous Receiver/Transmitter (UART) in 
+Verilog on the Programmable Logic (PL) of a Zynq-7000 SoC. The design contains a baud rate 
+generator, a finite-state-machine (FSM) based transmitter, and an FSM-based receiver that uses 
+16x oversampling with mid-bit sampling, together with a 2-flip-flop input synchronizer. The 
+UART runs at 9600 baud with 8 data bits, no parity and one stop bit (8N1) from a 50 MHz 
+clock. A self-checking FPGA top module sends the byte 0x41 ('A') through the transmitter, 
+receives it back through an internal loopback, compares the received byte, and shows the result 
+on four LEDs: all LEDs on indicates an error, while a pass alternately displays the upper nibble 
+(0100) and lower nibble (0001) of 'A'. The architecture is planned to be extended with FIFO 
+buffers and an AXI4-Lite wrapper so that the ARM Cortex-A9 Processing System (PS) can 
+configure the UART and exchange data through memory-mapped registers, demonstrating PSPL co-design. The design is verified through simulation in Vivado and hardware testing on the 
+FPGA board.

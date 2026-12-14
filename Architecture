@@ -1,0 +1,6 @@
+uart_fpga_test (top: reset sync, test FSM, LED mapping)
+└── uart_top
+    ├── baud_rate_generator   -> tx_enb (1x), rx_enb (16x)
+    ├── transmitter           -> tx, busy
+    └── receiver              -> rx_data, rdy
+

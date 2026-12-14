@@ -1,0 +1,5 @@
+Baud rate generator from a 50 MHz clock (1x transmit tick, 16x receive tick)
+FSM-based transmitter: idle, start, data (LSB first), stop
+FSM-based receiver with 16x oversampling, mid-bit sampling and start-bit glitch rejection
+2-flop synchronizers on the receive line and on the reset button
+Self-checking loopback test: sends 0x41 ('A'), compares the received byte, shows the result on 4 LEDs
